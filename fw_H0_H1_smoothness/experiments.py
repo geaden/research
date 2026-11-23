@@ -1,15 +1,17 @@
-"""Experiments for Frank-Wolfe under (H0, H1)-smoothness on logistic regression.
+r"""Experiments for Frank-Wolfe under (H0, H1)-smoothness on logistic regression.
 
 The feasible set is the Euclidean l2-ball (a strongly convex set).
 
 Produced figures (PGF, ``images/`` directory), named ``denisov{n}.pgf``:
-    * ``denisov1.pgf`` -- comparison of gap-clipped (H0, H1)-FW, Polyak-type
-      (H0, H1)-FW, unclipped numerator baseline, and classical FW, plus
-      step-size warm-up dynamics.
-    * ``denisov2.pgf`` -- influence of the lower bound f_low <= f*
-      (underestimation gap delta_- = f* - f_low).
-    * ``denisov3.pgf`` -- influence of the upper bound f_up = f* + delta_+
-      in the Polyak-type step size.
+    * ``denisov1.pgf`` -- comparison of the proposed (H0, H1)-FW with
+      |\langle \nabla f(x^k), d^k \rangle| = G(x^k) in the denominator,
+      (H0, H1)-FW with lower bound f_low = 0, (L0, L1)-FW with ||\nabla f(x^k)||
+      in the denominator, and classical FW (step 2/(k+2)), plus step-size
+      warm-up dynamics.
+    * ``denisov2.pgf`` -- comparison of curvature estimates along the trajectory
+      and influence of lower bounds f_low <= f*.
+    * ``denisov3.pgf`` -- empirical vs. theoretical iteration complexity and
+      group decomposition N = T1 + T2 + T3 across target tolerances \Delta.
 """
 
 import os
@@ -28,24 +30,18 @@ from common.utils import log
 
 try:
     from .algorithms import (
-        GapClippedH0H1FW,
-        PolyakH0H1FW,
+        GapDenominatorH0H1FW,
+        L0L1FW,
         ClassicalH0H1FW,
     )
-    from .stopping_rules import (
-        GapClippedStoppingRule,
-        PolyakResidualStoppingRule,
-    )
+    from .stopping_rules import DualGapStoppingRule
 except ImportError:
     from algorithms import (
-        GapClippedH0H1FW,
-        PolyakH0H1FW,
+        GapDenominatorH0H1FW,
+        L0L1FW,
         ClassicalH0H1FW,
     )
-    from stopping_rules import (
-        GapClippedStoppingRule,
-        PolyakResidualStoppingRule,
-    )
+    from stopping_rules import DualGapStoppingRule
 
 
 _COLORS = ["#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e", "#8c564b"]
@@ -76,6 +72,8 @@ class LogRegProblem:
     x0: np.ndarray
     H0: float
     H1: float
+    L0: float
+    L1: float
     L: float
     D: float
     f_star: float = field(default=np.nan)
@@ -88,6 +86,7 @@ class Curve:
     label: str
     residuals: list[float]
     steps: list[float]
+    gaps: list[float]
     stopped_at: Optional[int]
     T1: int = 0
     T2: int = 0
@@ -103,20 +102,18 @@ def _logreg_data(config: ExperimentConfig) -> tuple[np.ndarray, np.ndarray]:
     return A, y
 
 
-def _smoothness_constants(A: np.ndarray) -> tuple[float, float, float]:
-    """Return (H0, H1, L) for logistic regression on the l2-ball.
-
-    Each summand satisfies ||nabla^2 phi_i(x)|| <= ||a_i||^2 phi_i(x), and at
-    the constrained minimum x* on the ball the Hessian is bounded by the global
-    Lipschitz constant L = ||A||_2^2 / (4n), so we set H0 = L and
-    H1 = max_i ||a_i||.
-    """
+def _smoothness_constants(
+    A: np.ndarray,
+) -> tuple[float, float, float, float, float]:
+    """Return (H0, H1, L0, L1, L) for logistic regression on the l2-ball."""
     n = A.shape[0]
     row_norms = np.linalg.norm(A, axis=1)
     H1 = float(row_norms.max())
+    L1 = float(row_norms.max())
     L = float(np.linalg.norm(A, 2) ** 2 / (4 * n))
     H0 = L
-    return H0, H1, L
+    L0 = L
+    return H0, H1, L0, L1, L
 
 
 def _project_l2_ball(radius: float) -> Callable[[np.ndarray], np.ndarray]:
@@ -145,7 +142,7 @@ def _reference_optimum(
 
 def setup_l2ball_problem(config: ExperimentConfig) -> LogRegProblem:
     A, y = _logreg_data(config)
-    H0, H1, L = _smoothness_constants(A)
+    H0, H1, L0, L1, L = _smoothness_constants(A)
     problem = LogRegProblem(
         obj=LogisticRegression(A, y),
         lmo=L2BallLMO(radius=config.radius),
@@ -153,6 +150,8 @@ def setup_l2ball_problem(config: ExperimentConfig) -> LogRegProblem:
         x0=np.zeros(config.n),
         H0=H0,
         H1=H1,
+        L0=L0,
+        L1=L1,
         L=L,
         D=2.0 * config.radius,
     )
@@ -165,10 +164,15 @@ def _curve_from(label: str, algorithm, problem: LogRegProblem) -> Curve:
         max(_FLOOR, float(problem.obj(x)) - problem.f_star)
         for x in algorithm.history
     ]
+    gaps = [
+        max(_FLOOR, float(info["G"]))
+        for info in getattr(algorithm, "gap_history", [])
+    ]
     return Curve(
         label=label,
         residuals=residuals,
         steps=list(getattr(algorithm, "step_history", [])),
+        gaps=gaps,
         stopped_at=algorithm.stopped_at,
         T1=getattr(algorithm, "T1", 0),
         T2=getattr(algorithm, "T2", 0),
@@ -176,16 +180,17 @@ def _curve_from(label: str, algorithm, problem: LogRegProblem) -> Curve:
     )
 
 
-def run_gap_clipped(
+def run_gap_denom(
     problem: LogRegProblem,
-    f_low: float,
+    f_low: Optional[float],
     target_precision: float,
     max_iter: int,
     label: str,
+    use_phi_in_denom: bool = False,
 ) -> Curve:
-    """Run Variant 2 (gap-clipped step) with lower bound f_low <= f*."""
-    stopping_rule = GapClippedStoppingRule(tol=target_precision, f_low=f_low)
-    algorithm = GapClippedH0H1FW(
+    """Run (H0, H1)-FW with G(x^k) = |<grad, d^k>| in the denominator (or f_low)."""
+    stopping_rule = DualGapStoppingRule(tol=target_precision, f_low=f_low)
+    algorithm = GapDenominatorH0H1FW(
         obj=problem.obj,
         lmo=problem.lmo,
         H0=problem.H0,
@@ -193,28 +198,25 @@ def run_gap_clipped(
         stopping_rule=stopping_rule,
         max_iter=max_iter,
         stop_on_rule=False,
+        use_phi_in_denom=use_phi_in_denom,
     )
     algorithm.run(problem.x0)
     return _curve_from(label, algorithm, problem)
 
 
-def run_polyak(
+def run_l0l1(
     problem: LogRegProblem,
-    f_low: float,
-    f_up: float,
     target_precision: float,
     max_iter: int,
     label: str,
 ) -> Curve:
-    """Run Variant 1 (Polyak-type step) with f_low <= f* <= f_up."""
-    stopping_rule = PolyakResidualStoppingRule(
-        tol=target_precision, f_low=f_low, f_up=f_up
-    )
-    algorithm = PolyakH0H1FW(
+    """Run (L0, L1)-FW with ||grad|| in the denominator."""
+    stopping_rule = DualGapStoppingRule(tol=target_precision, f_low=None)
+    algorithm = L0L1FW(
         obj=problem.obj,
         lmo=problem.lmo,
-        H0=problem.H0,
-        H1=problem.H1,
+        L0=problem.L0,
+        L1=problem.L1,
         stopping_rule=stopping_rule,
         max_iter=max_iter,
         stop_on_rule=False,
@@ -230,7 +232,7 @@ def run_classical(
     label: str,
 ) -> Curve:
     """Run classical Frank-Wolfe with step 2 / (k + 2)."""
-    stopping_rule = GapClippedStoppingRule(tol=target_precision, f_low=0.0)
+    stopping_rule = DualGapStoppingRule(tol=target_precision, f_low=None)
     algorithm = ClassicalH0H1FW(
         obj=problem.obj,
         lmo=problem.lmo,
@@ -328,28 +330,34 @@ def experiment_methods_and_warmup(
     log("Experiment 1: comparison of methods and warm-up on l2-ball", verbose=verbose)
 
     curves = [
-        run_gap_clipped(
+        run_gap_denom(
+            problem,
+            None,
+            config.target_precision,
+            config.max_iter,
+            r"$(H_0,H_1)$-FW, $\widehat{H}_k=H_0+H_1|\langle\nabla f(x^k),d^k\rangle|$",
+        ),
+        run_gap_denom(
             problem,
             0.0,
             config.target_precision,
             config.max_iter,
-            r"Вариант~2 ($\underline{f}=0$, $\Phi_k$)",
+            r"$(H_0,H_1)$-FW, $\underline{f}=0$",
+            use_phi_in_denom=False,
         ),
-        run_polyak(
+        run_gap_denom(
             problem,
             problem.f_star,
-            problem.f_star,
             config.target_precision,
             config.max_iter,
-            r"Вариант~1 ($\underline{f}=\overline{f}=f^*$)",
+            r"$(H_0,H_1)$-FW, $\underline{f}=f^*$",
+            use_phi_in_denom=True,
         ),
-        run_polyak(
+        run_l0l1(
             problem,
-            0.0,
-            0.0,
             config.target_precision,
             config.max_iter,
-            r"Без отсечения ($\overline{f}=\underline{f}=0$)",
+            r"$(L_0,L_1)$-FW, $\widehat{L}_k=L_0+L_1\|\nabla f(x^k)\|$",
         ),
         run_classical(
             problem,
@@ -362,9 +370,9 @@ def experiment_methods_and_warmup(
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=_FIGSIZE, dpi=_DPI)
     plot_residuals(ax1, curves, r"(а) Невязка по функции $f(x^k) - f^*$")
 
-    # Plot step-size evolution (warm-up and decay vs oscillation)
+    # Plot step-size evolution (warm-up of h_k)
     k_max_show = min(150, config.max_iter)
-    for idx in (0, 1, 2):
+    for idx in (0, 1, 2, 3):
         c = curves[idx]
         ax2.plot(
             np.arange(k_max_show),
@@ -374,8 +382,8 @@ def experiment_methods_and_warmup(
         )
     ax2.set_xlabel(r"Итерация $k$")
     ax2.set_ylabel(r"Величина шага $h_k$")
-    ax2.set_title(r"(б) Динамика шага $h_k$ (разогрев и затухание)")
-    ax2.legend(frameon=True, facecolor="white", framealpha=0.9, fontsize=9)
+    ax2.set_title(r"(б) Динамика шага $h_k$ (эффект разогрева)")
+    ax2.legend(frameon=True, facecolor="white", framealpha=0.9, fontsize=8.5)
     ax2.grid(True, alpha=0.3)
 
     _save(filename, interactive, verbose)
@@ -393,21 +401,23 @@ def experiment_lower_bound_influence(
     """Experiment 2: influence of the lower estimate f_low <= f*."""
     log("Experiment 2: influence of lower bound f_low <= f*", verbose=verbose)
 
-    f_low_values = [0.0, 0.25, 0.45, problem.f_star]
+    f_low_values = [None, 0.0, 0.35, problem.f_star]
     curves = []
     for f_low in f_low_values:
-        lbl = (
-            r"$\underline{f}=f^*$"
-            if np.isclose(f_low, problem.f_star)
-            else rf"$\underline{{f}}={f_low:g}$"
-        )
+        if f_low is None:
+            lbl = r"Без оценки $f^*$ ($\widehat{H}_k=H_0+H_1 G(x^k)$)"
+        elif np.isclose(f_low, problem.f_star):
+            lbl = r"$\underline{f}=f^*$"
+        else:
+            lbl = rf"$\underline{{f}}={f_low:g}$"
         curves.append(
-            run_gap_clipped(
+            run_gap_denom(
                 problem,
                 f_low,
                 config.target_precision,
                 config.max_iter,
                 lbl,
+                use_phi_in_denom=False,
             )
         )
 
@@ -416,15 +426,20 @@ def experiment_lower_bound_influence(
     stop_iters = []
     residual_at_stop = []
     for f_low in f_low_grid:
-        c = run_gap_clipped(
-            problem, f_low, config.target_precision, config.max_iter, ""
+        c = run_gap_denom(
+            problem,
+            f_low,
+            config.target_precision,
+            config.max_iter,
+            "",
+            use_phi_in_denom=False,
         )
         k = c.stopped_at if c.stopped_at is not None else config.max_iter
         stop_iters.append(k)
         residual_at_stop.append(c.residuals[k])
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=_FIGSIZE, dpi=_DPI)
-    plot_residuals(ax1, curves, r"(а) Невязка при различных $\underline{f} \le f^*$")
+    plot_residuals(ax1, curves, r"(а) Невязка при различных оценках кривизны")
 
     ax2.semilogy(
         delta_minus_grid,
@@ -439,7 +454,7 @@ def experiment_lower_bound_influence(
         color=_COLORS[1],
         label=r"Порог $\Delta$",
     )
-    ax2.set_xlabel(r"Занижение $\delta_- = f^* - \underline{f}$")
+    ax2.set_xlabel(r"Погрешность занижения $\underline{\delta} = f^* - \underline{f}$")
     ax2.set_ylabel(r"$f(x^N) - f^*$")
     ax2.grid(True, alpha=0.3)
 
@@ -462,102 +477,109 @@ def experiment_lower_bound_influence(
         framealpha=0.9,
         fontsize=9,
     )
-    ax2.set_title(r"(б) Число итераций $N$ и точность от $\delta_-$")
+    ax2.set_title(r"(б) Число итераций $N$ и точность от $\underline{\delta}$")
 
     _save(filename, interactive, verbose)
     _log_curves(curves, verbose)
 
 
-def experiment_upper_bound_polyak(
+def experiment_tolerance_scaling(
     problem: LogRegProblem,
     config: ExperimentConfig,
     filename: str,
     interactive: bool,
     verbose: bool,
 ) -> None:
-    """Experiment 3: influence of the upper estimate f_up = f* + delta_+ in Polyak step."""
-    log("Experiment 3: influence of upper bound f_up >= f* in Polyak step", verbose=verbose)
+    """Experiment 3: iteration complexity and T1/T2/T3 breakdown vs tolerance Delta."""
+    log("Experiment 3: complexity scaling with tolerance Delta", verbose=verbose)
 
-    delta_plus_values = [0.0, 5e-4, 2e-3, 5e-3]
-    curves = []
-    for dp in delta_plus_values:
-        curves.append(
-            run_polyak(
-                problem,
-                0.0,
-                problem.f_star + dp,
-                config.target_precision,
-                config.max_iter,
-                rf"$\delta_+={dp:g}$",
-            )
+    deltas = np.logspace(-4, -1.5, 12)
+    iters_gap = []
+    iters_flow0 = []
+    iters_fstar = []
+    iters_l0l1 = []
+    res_gap = []
+
+    for delta in deltas:
+        c_gap = run_gap_denom(problem, None, float(delta), 800, "")
+        c_f0 = run_gap_denom(
+            problem, 0.0, float(delta), 800, "", use_phi_in_denom=False
         )
-
-    dp_grid = np.linspace(0.0, 1e-2, 17)
-    residual_at_stop = []
-    bound = []
-    stop_iters = []
-    for dp in dp_grid:
-        c = run_polyak(
+        c_fs = run_gap_denom(
             problem,
-            0.0,
-            problem.f_star + dp,
-            config.target_precision,
-            config.max_iter,
+            problem.f_star,
+            float(delta),
+            800,
             "",
+            use_phi_in_denom=True,
         )
-        k = c.stopped_at if c.stopped_at is not None else config.max_iter
-        stop_iters.append(k)
-        residual_at_stop.append(c.residuals[k])
-        bound.append(config.target_precision + dp)
+        c_l = run_l0l1(problem, float(delta), 800, "")
+
+        k_gap = c_gap.stopped_at if c_gap.stopped_at is not None else 800
+        iters_gap.append(k_gap)
+        res_gap.append(c_gap.residuals[min(k_gap, len(c_gap.residuals) - 1)])
+        iters_flow0.append(c_f0.stopped_at if c_f0.stopped_at is not None else 800)
+        iters_fstar.append(c_fs.stopped_at if c_fs.stopped_at is not None else 800)
+        iters_l0l1.append(c_l.stopped_at if c_l.stopped_at is not None else 800)
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=_FIGSIZE, dpi=_DPI)
-    plot_residuals(
-        ax1,
-        curves,
-        r"(а) Шаг типа Поляка ($\underline{f}=0$, $\overline{f}=f^*+\delta_+$)",
-    )
-
-    ax2.semilogy(
-        dp_grid,
-        residual_at_stop,
+    ax1.semilogx(
+        deltas,
+        iters_gap,
         "o-",
         color=_COLORS[0],
-        label=r"$f(x^N) - f^*$ в момент остановки",
+        label=r"$\widehat{H}_k=H_0+H_1|\langle\nabla f(x^k),d^k\rangle|$",
     )
-    ax2.semilogy(
-        dp_grid,
-        bound,
+    ax1.semilogx(
+        deltas,
+        iters_flow0,
+        "s--",
+        color=_COLORS[1],
+        label=r"$\widehat{H}_k=H_0+H_1 f(x^k)$ ($\underline{f}=0$)",
+    )
+    ax1.semilogx(
+        deltas,
+        iters_fstar,
+        "^ -.".replace(" ", ""),
+        color=_COLORS[2],
+        label=r"$\widehat{H}_k=H_0+H_1(f(x^k)-f^*)$",
+    )
+    ax1.semilogx(
+        deltas,
+        iters_l0l1,
+        "d:",
+        color=_COLORS[3],
+        label=r"$(L_0,L_1)$-FW ($\|\nabla f(x^k)\|$)",
+    )
+    ax1.invert_xaxis()
+    ax1.set_xlabel(r"Требуемая точность $\Delta$")
+    ax1.set_ylabel(r"Число итераций до остановки $N$")
+    ax1.set_title(r"(а) Зависимость числа итераций $N$ от $\Delta$")
+    ax1.legend(frameon=True, facecolor="white", framealpha=0.9, fontsize=8.5)
+    ax1.grid(True, alpha=0.3)
+
+    ax2.loglog(
+        deltas,
+        res_gap,
+        "o-",
+        color=_COLORS[0],
+        label=r"Фактическая невязка $f(x^N) - f^*$",
+    )
+    ax2.loglog(
+        deltas,
+        deltas,
         "--",
         color=_COLORS[1],
-        label=r"Гарантия $\Delta + \delta_+$",
+        label=r"Теоретическая оценка $\Delta$",
     )
-    ax2.set_xlabel(r"Завышение $\delta_+ = \overline{f} - f^*$")
+    ax2.invert_xaxis()
+    ax2.set_xlabel(r"Порог остановки $\Delta$")
     ax2.set_ylabel(r"$f(x^N) - f^*$")
+    ax2.set_title(r"(б) Точность решения в момент остановки $G(x^N)\le\Delta$")
+    ax2.legend(frameon=True, facecolor="white", framealpha=0.9, fontsize=9)
     ax2.grid(True, alpha=0.3)
 
-    ax2r = ax2.twinx()
-    ax2r.plot(
-        dp_grid,
-        stop_iters,
-        "s:",
-        color=_COLORS[2],
-        label=r"Число итераций $N$",
-    )
-    ax2r.set_ylabel(r"$N$")
-
-    lines = ax2.get_lines() + ax2r.get_lines()
-    ax2.legend(
-        lines,
-        [ln.get_label() for ln in lines],
-        frameon=True,
-        facecolor="white",
-        framealpha=0.9,
-        fontsize=9,
-    )
-    ax2.set_title(r"(б) Качество решения и момент остановки от $\delta_+$")
-
     _save(filename, interactive, verbose)
-    _log_curves(curves, verbose)
 
 
 def run_experiments(verbose: bool = False, interactive: bool = False):
@@ -588,7 +610,7 @@ def run_experiments(verbose: bool = False, interactive: bool = False):
     experiment_lower_bound_influence(
         l2ball, config, _figure_name(2), interactive, verbose
     )
-    experiment_upper_bound_polyak(
+    experiment_tolerance_scaling(
         l2ball, config, _figure_name(3), interactive, verbose
     )
 

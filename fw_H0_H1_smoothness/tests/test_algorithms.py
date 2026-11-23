@@ -4,32 +4,33 @@ import pytest
 from common.objectives import Objective
 from common.oracles.lmo import LMO
 from ..algorithms import (
+    GapDenominatorH0H1FW,
     GapClippedH0H1FW,
-    PolyakH0H1FW,
+    L0L1FW,
     ClassicalH0H1FW,
     AdaptiveH0H1FW,
 )
 from ..objectives import QuarticH0H1Problem
-from ..stopping_rules import GapClippedStoppingRule, PolyakResidualStoppingRule
+from ..stopping_rules import DualGapStoppingRule, GapClippedStoppingRule
 
 _TOL = 1e-3
 _MAX_ITER = 200
 
 
 @pytest.fixture()
-def gap_rule() -> GapClippedStoppingRule:
-    return GapClippedStoppingRule(tol=_TOL, f_low=0.0)
+def gap_rule() -> DualGapStoppingRule:
+    return DualGapStoppingRule(tol=_TOL, f_low=None)
 
 
 @pytest.fixture()
-def gap_clipped_fw(
+def gap_denom_fw(
     objective: Objective,
     lmo: LMO,
     smoothness: tuple[float, float],
-    gap_rule: GapClippedStoppingRule,
-) -> GapClippedH0H1FW:
+    gap_rule: DualGapStoppingRule,
+) -> GapDenominatorH0H1FW:
     H0, H1 = smoothness
-    return GapClippedH0H1FW(
+    return GapDenominatorH0H1FW(
         obj=objective,
         lmo=lmo,
         H0=H0,
@@ -43,53 +44,53 @@ def _values(objective: Objective, history: list[np.ndarray]) -> np.ndarray:
     return np.array([float(objective(x)) for x in history])
 
 
-def test_gap_clipped_fw_stops_on_rule(
-    gap_clipped_fw: GapClippedH0H1FW,
+def test_gap_denom_fw_stops_on_rule(
+    gap_denom_fw: GapDenominatorH0H1FW,
     objective: Objective,
     x0: np.ndarray,
     f_star: float,
 ):
-    """It should stop once the clipped gap phi_k <= tol."""
-    result = gap_clipped_fw.run(x0)
+    """It should stop once G(x^k) = |<grad, d^k>| <= tol without any f* estimate."""
+    result = gap_denom_fw.run(x0)
 
     assert result
-    k = gap_clipped_fw.stopped_at
+    k = gap_denom_fw.stopped_at
     assert k is not None
-    assert len(gap_clipped_fw.history) == k + 1
-    assert len(gap_clipped_fw.gap_history) == k + 1
-    assert len(gap_clipped_fw.step_history) == k
-    assert gap_clipped_fw.gap_history[-1]["phi"] <= _TOL
-    assert all(g["phi"] > _TOL for g in gap_clipped_fw.gap_history[:-1])
-    np.testing.assert_allclose(result.x_opt, gap_clipped_fw.history[-1])
+    assert len(gap_denom_fw.history) == k + 1
+    assert len(gap_denom_fw.gap_history) == k + 1
+    assert len(gap_denom_fw.step_history) == k
+    assert gap_denom_fw.gap_history[-1]["G"] <= _TOL
+    assert all(g["G"] > _TOL for g in gap_denom_fw.gap_history[:-1])
+    np.testing.assert_allclose(result.x_opt, gap_denom_fw.history[-1])
     assert float(objective(result.x_opt)) - f_star <= _TOL + 1e-9
-    assert gap_clipped_fw.metrics["iterations"] == k
-    assert gap_clipped_fw.T1 + gap_clipped_fw.T2 + gap_clipped_fw.T3 == k
+    assert gap_denom_fw.metrics["iterations"] == k
+    assert gap_denom_fw.T1 + gap_denom_fw.T2 + gap_denom_fw.T3 == k
 
 
-def test_gap_clipped_fw_monotonic_descent(
-    gap_clipped_fw: GapClippedH0H1FW,
+def test_gap_denom_fw_monotonic_descent(
+    gap_denom_fw: GapDenominatorH0H1FW,
     objective: Objective,
     x0: np.ndarray,
 ):
     """It should monotonically decrease the objective with steps in [0, 1]."""
-    gap_clipped_fw.run(x0)
+    gap_denom_fw.run(x0)
 
-    values = _values(objective, gap_clipped_fw.history)
+    values = _values(objective, gap_denom_fw.history)
     assert np.all(np.diff(values) <= 1e-12)
-    assert all(0.0 <= h <= 1.0 for h in gap_clipped_fw.step_history)
+    assert all(0.0 <= h <= 1.0 for h in gap_denom_fw.step_history)
 
 
-def test_gap_clipped_fw_continues_after_rule(
+def test_gap_denom_fw_continues_after_rule(
     objective: Objective,
     lmo: LMO,
     smoothness: tuple[float, float],
-    gap_rule: GapClippedStoppingRule,
+    gap_rule: DualGapStoppingRule,
     x0: np.ndarray,
     f_star: float,
 ):
     """It should keep iterating when stop_on_rule is False."""
     H0, H1 = smoothness
-    algorithm = GapClippedH0H1FW(
+    algorithm = GapDenominatorH0H1FW(
         obj=objective,
         lmo=lmo,
         H0=H0,
@@ -107,65 +108,73 @@ def test_gap_clipped_fw_continues_after_rule(
     assert float(objective(algorithm.history[-1])) - f_star < 1e-6
 
 
-def test_polyak_fw_stops_and_guarantees_quality(
+def test_gap_denom_fw_with_lower_bound(
     objective: Objective,
     lmo: LMO,
     smoothness: tuple[float, float],
     x0: np.ndarray,
     f_star: float,
 ):
-    """It should stop when f(x^k) - f_up <= tol and satisfy f(x^k) - f* <= tol + delta_+."""
+    """It should support lower bound f_low <= f* both in numerator and denominator."""
     H0, H1 = smoothness
-    delta_plus = 2e-3
-    rule = PolyakResidualStoppingRule(
-        tol=_TOL, f_low=0.0, f_up=f_star + delta_plus
-    )
-    algorithm = PolyakH0H1FW(
+    rule = GapClippedStoppingRule(tol=_TOL, f_low=0.0)
+    alg_clipped = GapClippedH0H1FW(
         obj=objective,
         lmo=lmo,
         H0=H0,
         H1=H1,
         stopping_rule=rule,
         max_iter=_MAX_ITER,
+        use_phi_in_denom=False,
     )
+    res1 = alg_clipped.run(x0)
+    assert alg_clipped.stopped_at is not None
+    assert float(objective(res1.x_opt)) - f_star <= _TOL + 1e-9
 
-    result = algorithm.run(x0)
-
-    assert algorithm.stopped_at is not None
-    assert float(objective(result.x_opt)) - f_star <= _TOL + delta_plus + 1e-9
-    assert algorithm.T1 + algorithm.T2 + algorithm.T3 == algorithm.stopped_at
-
-
-def test_polyak_fw_zero_step_when_residual_non_positive(
-    objective: Objective,
-    lmo: LMO,
-    smoothness: tuple[float, float],
-    x0: np.ndarray,
-):
-    """It should take h_k = 0 when f(x^k) - f_up <= 0."""
-    H0, H1 = smoothness
-    rule = PolyakResidualStoppingRule(tol=-1.0, f_low=0.0, f_up=10.0)
-    algorithm = PolyakH0H1FW(
+    alg_phi_denom = GapDenominatorH0H1FW(
         obj=objective,
         lmo=lmo,
         H0=H0,
         H1=H1,
         stopping_rule=rule,
-        max_iter=5,
-        stop_on_rule=False,
+        max_iter=_MAX_ITER,
+        use_phi_in_denom=True,
+    )
+    res2 = alg_phi_denom.run(x0)
+    assert alg_phi_denom.stopped_at is not None
+    assert float(objective(res2.x_opt)) - f_star <= _TOL + 1e-9
+
+
+def test_l0l1_fw_baseline(
+    objective: Objective,
+    lmo: LMO,
+    smoothness: tuple[float, float],
+    gap_rule: DualGapStoppingRule,
+    x0: np.ndarray,
+    f_star: float,
+):
+    """It should run the (L0, L1)-FW baseline with ||grad|| in the denominator."""
+    L0, L1 = smoothness
+    algorithm = L0L1FW(
+        obj=objective,
+        lmo=lmo,
+        L0=L0,
+        L1=L1,
+        stopping_rule=gap_rule,
+        max_iter=_MAX_ITER,
     )
 
-    algorithm.run(x0)
+    result = algorithm.run(x0)
 
-    assert algorithm.step_history == [0.0] * 5
-    for x in algorithm.history:
-        np.testing.assert_allclose(x, x0)
+    assert algorithm.stopped_at is not None
+    assert float(objective(result.x_opt)) - f_star <= _TOL + 1e-9
+    assert algorithm.T1 + algorithm.T2 + algorithm.T3 == algorithm.stopped_at
 
 
 def test_classical_fw_with_and_without_rule(
     objective: Objective,
     lmo: LMO,
-    gap_rule: GapClippedStoppingRule,
+    gap_rule: DualGapStoppingRule,
     x0: np.ndarray,
 ):
     """It should run classical FW and optionally record when the rule fires."""
@@ -186,7 +195,7 @@ def test_classical_fw_with_and_without_rule(
 def test_adaptive_fw_convergence(
     objective: Objective,
     lmo: LMO,
-    gap_rule: GapClippedStoppingRule,
+    gap_rule: DualGapStoppingRule,
     x0: np.ndarray,
 ):
     """It should adapt H0, H1 via backtracking and decrease f."""

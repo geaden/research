@@ -1,30 +1,35 @@
 """Stopping rules for (H0, H1)-smooth Frank-Wolfe algorithms."""
 
+from typing import Optional
 import numpy as np
 
 
-class GapClippedStoppingRule:
-    r"""Stopping rule based on the clipped gap \Phi_k = min(G(x^k), f(x^k) - f_low).
+class DualGapStoppingRule:
+    r"""Stopping rule based on the Frank-Wolfe duality gap G(x^k) = |<\nabla f(x^k), d^k>| <= \Delta.
 
-    Since G(x^k) >= f(x^k) - f* by convexity and f(x^k) - f_low >= f(x^k) - f*
-    for any lower bound f_low <= f*, the quantity \Phi_k satisfies
-    f(x^k) - f* <= \Phi_k <= G(x^k). Thus \Phi_k <= \Delta guarantees
-    f(x^k) - f* <= \Delta.
+    By convexity of f and the definition of s^k in argmin_{s in Q} <\nabla f(x^k), s>,
+    one has 0 <= f(x^k) - f* <= <\nabla f(x^k), x^k - s^k> = |<\nabla f(x^k), d^k>| = G(x^k).
+    If an optional lower bound f_low <= f* is also supplied, the quantity
+    \Phi_k = min(G(x^k), f(x^k) - f_low) satisfies f(x^k) - f* <= \Phi_k <= G(x^k).
     """
 
-    def __init__(self, tol: float, f_low: float = 0.0):
+    def __init__(self, tol: float, f_low: Optional[float] = None):
         self.tol = tol
         self.f_low = f_low
 
     def compute_metrics(
         self, f_val: float, grad: np.ndarray, d: np.ndarray
     ) -> dict[str, float]:
-        """Compute dual gap G(x^k), overestimated residual, and clipped gap."""
-        G_k = float(-np.dot(grad, d))
+        """Compute dual gap G(x^k) = |<grad, d>| and optional lower-bound residual."""
+        G_k = float(abs(np.dot(grad, d)))
         D_k = float(np.linalg.norm(d))
         M_k = float(np.linalg.norm(grad))
-        r_check = max(0.0, float(f_val) - self.f_low)
-        phi_k = min(G_k, r_check)
+        if self.f_low is None:
+            r_check = G_k
+            phi_k = G_k
+        else:
+            r_check = max(0.0, float(f_val) - self.f_low)
+            phi_k = min(G_k, r_check)
         return {
             "G": G_k,
             "r_check": r_check,
@@ -39,38 +44,6 @@ class GapClippedStoppingRule:
         return metrics["phi"] <= self.tol
 
 
-class PolyakResidualStoppingRule:
-    r"""Stopping rule for Polyak-type Frank-Wolfe based on \hat{r}_k = f(x^k) - f_up.
+# Backward-compatible alias
+GapClippedStoppingRule = DualGapStoppingRule
 
-    For an upper estimate f_up >= f*, \hat{r}_k <= \Delta guarantees
-    f(x^k) - f* <= \Delta + (f_up - f*).
-    """
-
-    def __init__(self, tol: float, f_low: float = 0.0, f_up: float = 0.0):
-        assert f_up >= f_low, "Upper bound f_up must be >= lower bound f_low"
-        self.tol = tol
-        self.f_low = f_low
-        self.f_up = f_up
-
-    def compute_metrics(
-        self, f_val: float, grad: np.ndarray, d: np.ndarray
-    ) -> dict[str, float]:
-        """Compute residual estimates and dual gap."""
-        G_k = float(-np.dot(grad, d))
-        D_k = float(np.linalg.norm(d))
-        M_k = float(np.linalg.norm(grad))
-        r_check = max(0.0, float(f_val) - self.f_low)
-        r_hat = float(f_val) - self.f_up
-        return {
-            "G": G_k,
-            "r_check": r_check,
-            "r_hat": r_hat,
-            "phi": r_hat,
-            "D": D_k,
-            "M": M_k,
-        }
-
-    def check(self, f_val: float, grad: np.ndarray, d: np.ndarray) -> bool:
-        """Return True if f(x^k) - f_up <= tol."""
-        metrics = self.compute_metrics(f_val, grad, d)
-        return metrics["r_hat"] <= self.tol

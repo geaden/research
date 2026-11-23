@@ -1,10 +1,26 @@
 import numpy as np
 import pytest
 
-from ..stopping_rules import GapClippedStoppingRule, PolyakResidualStoppingRule
+from ..stopping_rules import DualGapStoppingRule, GapClippedStoppingRule
 
 _GRAD = np.array([3.0, 4.0])  # ||grad|| = 5
-_D = np.array([-1.0, 0.0])  # ||d|| = 1, G = -<grad, d> = 3
+_D = np.array([-1.0, 0.0])  # ||d|| = 1, G = |<grad, d>| = 3
+
+
+def test_dual_gap_stopping_rule_without_f_low():
+    """It should compute G = |<grad, d>| and check G <= tol without any f_low."""
+    rule = DualGapStoppingRule(tol=0.5, f_low=None)
+
+    m1 = rule.compute_metrics(f_val=100.0, grad=_GRAD, d=_D)
+    assert m1["G"] == pytest.approx(3.0)
+    assert m1["r_check"] == pytest.approx(3.0)
+    assert m1["phi"] == pytest.approx(3.0)
+    assert m1["M"] == pytest.approx(5.0)
+    assert m1["D"] == pytest.approx(1.0)
+    assert not rule.check(f_val=100.0, grad=_GRAD, d=_D)
+
+    small_d = np.array([-0.1, 0.0])  # G = 0.3
+    assert rule.check(f_val=100.0, grad=_GRAD, d=small_d)
 
 
 def test_gap_clipped_stopping_rule_metrics():
@@ -34,17 +50,3 @@ def test_gap_clipped_stopping_rule_when_gap_is_smaller():
     assert metrics["r_check"] == pytest.approx(1.0)
     assert metrics["phi"] == pytest.approx(0.15)
     assert rule.check(f_val=1.0, grad=_GRAD, d=small_d)
-
-
-def test_polyak_residual_stopping_rule():
-    """It should check f(x) - f_up <= tol and validate f_up >= f_low."""
-    rule = PolyakResidualStoppingRule(tol=0.1, f_low=0.2, f_up=0.5)
-
-    m = rule.compute_metrics(f_val=0.55, grad=_GRAD, d=_D)
-    assert m["r_check"] == pytest.approx(0.35)
-    assert m["r_hat"] == pytest.approx(0.05)
-    assert rule.check(f_val=0.55, grad=_GRAD, d=_D)
-    assert not rule.check(f_val=0.7, grad=_GRAD, d=_D)
-
-    with pytest.raises(AssertionError):
-        PolyakResidualStoppingRule(tol=0.1, f_low=0.6, f_up=0.5)
