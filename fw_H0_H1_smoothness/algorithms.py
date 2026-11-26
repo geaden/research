@@ -1,4 +1,4 @@
-"""Frank-Wolfe algorithms for convex optimization under (H0, H1)-smoothness."""
+"""Frank-Wolfe algorithms for optimization under (H0, H1)-smoothness."""
 
 from typing import Optional
 import numpy as np
@@ -21,19 +21,17 @@ StoppingRuleType = DualGapStoppingRule
 class GapDenominatorH0H1FW(BaseFrankWolfe):
     r"""Frank-Wolfe method for (H0, H1)-smooth functions with dual-gap curvature bound.
 
-    Since f is convex on Q and s^k \in \argmin_{s \in Q} \langle \nabla f(x^k), s \rangle,
+    For a \gamma-quasar-convex function f on Q (\gamma \in (0, 1], with \gamma = 1
+    for standard convex functions) and s^k \in \argmin_{s \in Q} \langle \nabla f(x^k), s \rangle,
     one has
-        0 <= f(x^k) - f* <= \langle \nabla f(x^k), x^k - s^k \rangle = |\langle \nabla f(x^k), d^k \rangle| = G(x^k).
-    Replacing the gradient norm in the (L0, L1)-smooth denominator by the absolute
-    value of the linear gap G(x^k) = |\langle \nabla f(x^k), d^k \rangle| yields the
-    curvature bound and step size without any estimate of f*:
-        \widehat{H}_k = H0 + H1 * G(x^k),
-        h_k = min(1, G(x^k) / (e * \widehat{H}_k * ||d^k||^2)).
-
-    If a lower bound f_low <= f* is also supplied in ``stopping_rule``, the
-    method can optionally use the tightened residual bound
-    \Phi_k = min(G(x^k), f(x^k) - f_low) in the denominator (\widehat{H}_k = H0 + H1 * \Phi_k)
-    or in the numerator with \widehat{H}_k = H0 + H1 * (f(x^k) - f_low).
+        0 <= f(x^k) - f* <= (1 / \gamma) \langle \nabla f(x^k), x^k - s^k \rangle
+                         = (1 / \gamma) |\langle \nabla f(x^k), d^k \rangle| = G_k / \gamma.
+    In Regime 1 (even for non-convex functions where f(x^k) - f* <= G_k or with
+    quasar-convex parameter \gamma), replacing the gradient norm in the
+    (L0, L1)-smooth denominator by G_k / \gamma yields the curvature bound and
+    step size without any estimate of f*:
+        \widehat{H}_k = H0 + (H1 / \gamma) * G_k,
+        h_k = min(1, G_k / (e * \widehat{H}_k * ||d^k||^2)).
     """
 
     def __init__(
@@ -42,7 +40,8 @@ class GapDenominatorH0H1FW(BaseFrankWolfe):
         lmo: LMO,
         H0: float,
         H1: float,
-        stopping_rule: DualGapStoppingRule,
+        stopping_rule: Optional[DualGapStoppingRule] = None,
+        gamma: float = 1.0,
         max_iter: int = 300,
         tol: float = 1e-14,
         stop_on_rule: bool = True,
@@ -51,9 +50,11 @@ class GapDenominatorH0H1FW(BaseFrankWolfe):
         super().__init__(obj=obj, lmo=lmo)
         assert H0 >= 0, "H0 must be non-negative"
         assert H1 >= 0, "H1 must be non-negative"
+        assert 0.0 < gamma <= 1.0, "gamma must be in (0, 1]"
 
         self.H0 = H0
         self.H1 = H1
+        self.gamma = gamma
         self.stopping_rule = stopping_rule
         self.max_iter = max_iter
         self.tol = tol
@@ -86,27 +87,39 @@ class GapDenominatorH0H1FW(BaseFrankWolfe):
             d_k = s_k - x
             D_k = float(np.linalg.norm(d_k))
 
-            info = self.stopping_rule.compute_metrics(f_val, grad, d_k)
-            self.gap_history.append(info)
+            if self.stopping_rule is not None:
+                info = self.stopping_rule.compute_metrics(f_val, grad, d_k)
+                self.gap_history.append(info)
+                if self.stopped_at is None and self.stopping_rule.check(
+                    f_val, grad, d_k
+                ):
+                    self.stopped_at = k
+                    if self.stop_on_rule:
+                        break
+                G_k = info["G"]
+                r_check = info["r_check"]
+                phi_k = info["phi"]
+                has_f_low = self.stopping_rule.f_low is not None
+            else:
+                G_k = float(abs(np.dot(grad, d_k)))
+                M_k = float(np.linalg.norm(grad))
+                r_check = G_k
+                phi_k = G_k
+                has_f_low = False
+                self.gap_history.append(
+                    {"G": G_k, "r_check": G_k, "phi": G_k, "D": D_k, "M": M_k}
+                )
 
-            if self.stopped_at is None and self.stopping_rule.check(f_val, grad, d_k):
-                self.stopped_at = k
-                if self.stop_on_rule:
-                    break
-
-            G_k = info["G"]
-            r_check = info["r_check"]
-            phi_k = info["phi"]
-
-            if self.stopping_rule.f_low is None:
-                denom_residual = G_k
+            if not has_f_low:
+                denom_residual = G_k / self.gamma
                 numerator = G_k
             elif self.use_phi_in_denom:
-                denom_residual = phi_k
+                denom_residual = phi_k / self.gamma
                 numerator = G_k
             else:
                 denom_residual = r_check
                 numerator = phi_k
+
 
             H_hat_k = self._smoothness_bound(denom_residual)
 
@@ -130,6 +143,7 @@ class GapDenominatorH0H1FW(BaseFrankWolfe):
             self.track(x)
 
         return Result(x0=x0.copy(), x_opt=x.copy())
+
 
     @property
     def metrics(self) -> dict:
@@ -166,7 +180,7 @@ class L0L1FW(BaseFrankWolfe):
         lmo: LMO,
         L0: float,
         L1: float,
-        stopping_rule: DualGapStoppingRule,
+        stopping_rule: Optional[DualGapStoppingRule] = None,
         max_iter: int = 300,
         tol: float = 1e-14,
         stop_on_rule: bool = True,
@@ -205,15 +219,22 @@ class L0L1FW(BaseFrankWolfe):
             D_k = float(np.linalg.norm(d_k))
             M_k = float(np.linalg.norm(grad))
 
-            info = self.stopping_rule.compute_metrics(f_val, grad, d_k)
-            self.gap_history.append(info)
+            if self.stopping_rule is not None:
+                info = self.stopping_rule.compute_metrics(f_val, grad, d_k)
+                self.gap_history.append(info)
+                if self.stopped_at is None and self.stopping_rule.check(
+                    f_val, grad, d_k
+                ):
+                    self.stopped_at = k
+                    if self.stop_on_rule:
+                        break
+                G_k = info["G"]
+            else:
+                G_k = float(abs(np.dot(grad, d_k)))
+                self.gap_history.append(
+                    {"G": G_k, "r_check": G_k, "phi": G_k, "D": D_k, "M": M_k}
+                )
 
-            if self.stopped_at is None and self.stopping_rule.check(f_val, grad, d_k):
-                self.stopped_at = k
-                if self.stop_on_rule:
-                    break
-
-            G_k = info["G"]
             L_hat_k = self.L0 + self.L1 * M_k
 
             if D_k > 1e-12 and G_k > 0:

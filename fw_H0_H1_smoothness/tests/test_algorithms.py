@@ -10,8 +10,9 @@ from ..algorithms import (
     ClassicalH0H1FW,
     AdaptiveH0H1FW,
 )
-from ..objectives import QuarticH0H1Problem
+from ..objectives import QuarticH0H1Problem, QuasarH0H1Problem
 from ..stopping_rules import DualGapStoppingRule, GapClippedStoppingRule
+
 
 _TOL = 1e-3
 _MAX_ITER = 200
@@ -227,3 +228,28 @@ def test_quartic_h0_h1_objective():
     x = np.zeros(8)
     assert prob(x) > 0.0
     assert np.linalg.norm(prob.grad(x)) > 0.0
+
+
+def test_quasar_h0_h1_objective_and_fw(lmo: LMO):
+    """It should optimize the non-convex quasar-convex objective with gamma in (0, 1]."""
+    prob = QuasarH0H1Problem(
+        dim=10, H0=0.2, H1=4.0, alpha=0.04, omega=3.0, shift_scale=0.5, seed=11
+    )
+    x_opt = prob.x_optimal
+    assert prob(x_opt) == pytest.approx(0.0)
+    np.testing.assert_allclose(prob.grad(x_opt), np.zeros(10), atol=1e-12)
+
+    rule = DualGapStoppingRule(tol=1e-3, f_low=None)
+    alg = GapDenominatorH0H1FW(
+        obj=prob,
+        lmo=lmo,
+        H0=prob.H0 + 4.0 * prob.alpha * (prob.omega ** 2),
+        H1=prob.H1,
+        stopping_rule=rule,
+        gamma=0.5,
+        max_iter=150,
+    )
+    res = alg.run(np.zeros(10))
+    assert alg.stopped_at is not None
+    assert float(prob(res.x_opt)) <= 1e-3 / 0.5
+

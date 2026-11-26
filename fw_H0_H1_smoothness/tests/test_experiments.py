@@ -49,18 +49,12 @@ def test_run_methods_on_l2ball():
     assert problem.D == pytest.approx(2.0)
     assert np.isfinite(problem.f_star)
 
-    c_gap = run_gap_denom(
-        problem, None, config.target_precision, config.max_iter, "gap"
-    )
-    c_l0l1 = run_l0l1(
-        problem, config.target_precision, config.max_iter, "l0l1"
-    )
-    c_classical = run_classical(
-        problem, config.target_precision, config.max_iter, "classical"
-    )
+    c_gap = run_gap_denom(problem, config.max_iter, "gap")
+    c_l0l1 = run_l0l1(problem, config.max_iter, "l0l1")
+    c_classical = run_classical(problem, config.max_iter, "classical")
 
     for curve in (c_gap, c_l0l1, c_classical):
         assert len(curve.residuals) == config.max_iter + 1
-        assert curve.stopped_at is not None
         assert min(curve.residuals) >= 0.0
     assert c_gap.residuals[-1] < c_classical.residuals[-1]
+
