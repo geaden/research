@@ -30,7 +30,7 @@ def test_smoothness_constants():
     L0, L1, L = _smoothness_constants(A)
     assert L1 == pytest.approx(5.0)
     assert L == pytest.approx(np.linalg.norm(A, 2) ** 2 / 8)
-    assert L0 == pytest.approx(1e-2 * L)
+    assert L0 == pytest.approx(L)
 
 
 def test_convex_experiment_runs():
@@ -52,6 +52,7 @@ def test_convex_experiment_runs():
         config.max_iter_convex,
         "proposed",
         f_star=problem.f_star,
+        adaptive=True,
     )
     c_class = run_classical(
         problem.obj,
@@ -68,7 +69,7 @@ def test_convex_experiment_runs():
 
 
 def test_nonconvex_experiment_runs():
-    config = ExperimentConfig(nonconvex_dim=16, max_iter_nonconvex=80)
+    config = ExperimentConfig(qpt_qubits=1, max_iter_nonconvex=60)
     problem = setup_nonconvex_problem(config)
     oracle = MixedInexactOracle(
         obj=problem.obj,
@@ -85,6 +86,7 @@ def test_nonconvex_experiment_runs():
         oracle,
         config.max_iter_nonconvex,
         "proposed",
+        adaptive=True,
     )
     c_class = run_classical(
         problem.obj,

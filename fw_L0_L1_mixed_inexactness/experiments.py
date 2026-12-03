@@ -3,13 +3,15 @@
 
 Produced figures (PGF, ``images/`` directory):
     * ``exp1_convex.pgf`` -- convex case: logistic regression on the unit l2-ball
-      comparing Algorithm 1 (step h_k) with classical Frank-Wolfe (step 2/(k+2))
-      under mixed gradient inexactness, alongside the influence of the absolute
-      error parameter delta.
-    * ``exp2_nonconvex.pgf`` -- non-convex case: indefinite quadratic-cubic
-      (L0, L1)-smooth objective on the unit l2-ball comparing Algorithm 1 (step h_k)
-      with classical Frank-Wolfe (step 2/(k+2)) in terms of the minimum duality
-      gap min_{0 <= j <= k} G(x^j) and objective value f(x^k).
+      comparing Algorithm 1 (certified fixed constants and automatic selection of
+      local constants) with classical Frank-Wolfe (step 2/(k+2)) under mixed
+      gradient inexactness, alongside the influence of the absolute error parameter
+      delta.
+    * ``exp2_nonconvex.pgf`` -- non-convex case: rank-1 Burer-Monteiro quantum
+      process tomography (QPT) problem on the Euclidean ball (Nandhan et al.,
+      arXiv:2605.25255; Quiroga & Kyrillidis, 2023) comparing automatic step-size
+      selection with classical Frank-Wolfe (step 2/(k+2)) in terms of the minimum
+      duality gap min_{0 <= j < k} G(x_j) and objective value f(x_k).
 """
 
 import os
@@ -27,14 +29,22 @@ from common.plot_utils import preamble, do_show_plot
 from common.utils import log
 
 try:
-    from .objectives import NonconvexCubicObjective
+    from .objectives import QuantumProcessTomographyObjective
     from .oracles import MixedInexactOracle, MixedInexactObjectiveWrapper
-    from .algorithms import ProposedMixedInexactFW, ClassicalMixedInexactFW
+    from .algorithms import (
+        ProposedMixedInexactFW,
+        AdaptiveMixedInexactFW,
+        ClassicalMixedInexactFW,
+    )
     from .stopping_rules import InexactDualGapStoppingRule
 except ImportError:
-    from objectives import NonconvexCubicObjective
+    from objectives import QuantumProcessTomographyObjective
     from oracles import MixedInexactOracle, MixedInexactObjectiveWrapper
-    from algorithms import ProposedMixedInexactFW, ClassicalMixedInexactFW
+    from algorithms import (
+        ProposedMixedInexactFW,
+        AdaptiveMixedInexactFW,
+        ClassicalMixedInexactFW,
+    )
     from stopping_rules import InexactDualGapStoppingRule
 
 
@@ -52,13 +62,13 @@ class ExperimentConfig:
     n: int = 100  # convex problem dimension (= number of samples)
     alpha: float = 5e-3  # relative inexactness
     delta: float = 5e-4  # absolute inexactness
-    radius: float = 1.0  # radius of the l2-ball (D = 2 * radius)
+    radius: float = 1.0  # radius of the l2-ball for convex problem (D = 2 * radius)
     max_iter_convex: int = 300
     max_iter_nonconvex: int = 400
-    nonconvex_dim: int = 50
-    nonconvex_L0: float = 0.8
-    nonconvex_L1: float = 1.5
-    nonconvex_neg_curv: float = 1.5
+    qpt_qubits: int = 2
+    qpt_radius: float = 2.0  # radius tau of QPT ball (D = 2 * tau = 4)
+    qpt_lam: float = 0.05
+    qpt_noise_std: float = 0.01
     seed: int = 42
 
 
@@ -75,13 +85,14 @@ class ConvexProblem:
     L: float
     D: float
     f_star: float = field(default=np.nan)
+    f_star_gap: float = field(default=np.nan)
 
 
 @dataclass
 class NonconvexProblem:
-    """Non-convex (L0, L1)-smooth problem on the l2-ball."""
+    """Non-convex rank-1 Burer-Monteiro QPT problem on the Euclidean ball."""
 
-    obj: NonconvexCubicObjective
+    obj: QuantumProcessTomographyObjective
     lmo: LMO
     x0: np.ndarray
     L0: float
@@ -101,6 +112,7 @@ class Curve:
     tilde_gaps: list[float]
     steps: list[float]
     eps_max: float = 0.0
+    M_max: float = 0.0
     stopped_at: Optional[int] = None
 
 
@@ -119,12 +131,17 @@ def _logreg_data(config: ExperimentConfig) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _smoothness_constants(A: np.ndarray) -> tuple[float, float, float]:
-    """Return (L0, L1, L) for the logistic regression objective."""
+    """Return certified valid pair (L0, L1, L) for logistic regression.
+
+    Since ||nabla^2 f(x)||_2 <= L := ||A||_2^2 / (4 m) globally, setting L0 = L
+    and L1 = max_i ||a_i||_2 guarantees ||nabla^2 f(x)||_2 <= L0 + L1 ||nabla f(x)||_2
+    at every point x in R^n.
+    """
     m = A.shape[0]
     row_norms = np.linalg.norm(A, axis=1)
     L1 = float(row_norms.max())
     L = float(np.linalg.norm(A, 2) ** 2 / (4 * m))
-    L0 = 1e-2 * L
+    L0 = L
     return L0, L1, L
 
 
@@ -136,8 +153,16 @@ def _project_l2_ball(radius: float) -> Callable[[np.ndarray], np.ndarray]:
     return project
 
 
-def _reference_optimum(problem: ConvexProblem, iterations: int = 30_000) -> float:
-    """Compute reference optimal value f* via FISTA with exact gradients."""
+def _exact_gap(obj: Objective, lmo: LMO, x: np.ndarray) -> float:
+    grad = obj.grad(x)
+    s = lmo(grad)
+    return float(np.dot(grad, x - s))
+
+
+def _reference_optimum(
+    problem: ConvexProblem, iterations: int = 30_000
+) -> tuple[float, float]:
+    """Compute reference optimal value f* via FISTA and its exact FW gap certificate."""
     x = problem.x0.copy()
     z = x.copy()
     t = 1.0
@@ -147,7 +172,9 @@ def _reference_optimum(problem: ConvexProblem, iterations: int = 30_000) -> floa
         t_next = 0.5 * (1.0 + np.sqrt(1.0 + 4.0 * t * t))
         z = x_next + (t - 1.0) / t_next * (x_next - x)
         x, t = x_next, t_next
-    return float(problem.obj(x))
+    f_val = float(problem.obj(x))
+    gap_cert = _exact_gap(problem.obj, problem.lmo, x)
+    return f_val, gap_cert
 
 
 def setup_convex_problem(config: ExperimentConfig) -> ConvexProblem:
@@ -165,37 +192,30 @@ def setup_convex_problem(config: ExperimentConfig) -> ConvexProblem:
         L=L,
         D=2.0 * config.radius,
     )
-    problem.f_star = _reference_optimum(problem)
+    problem.f_star, problem.f_star_gap = _reference_optimum(problem)
     return problem
 
 
 def setup_nonconvex_problem(config: ExperimentConfig) -> NonconvexProblem:
-    """Build the non-convex (L0, L1)-smooth problem on the unit l2-ball."""
-    obj = NonconvexCubicObjective(
-        dim=config.nonconvex_dim,
-        L0=config.nonconvex_L0,
-        L1=config.nonconvex_L1,
-        neg_curv=config.nonconvex_neg_curv,
-        shift_scale=0.25,
+    """Build the non-convex rank-1 Burer-Monteiro QPT problem (arXiv:2605.25255)."""
+    obj = QuantumProcessTomographyObjective(
+        n_qubits=config.qpt_qubits,
+        lam=config.qpt_lam,
+        noise_std=config.qpt_noise_std,
         seed=config.seed,
     )
+    l0, l1 = obj.smoothness_upper_bound(config.qpt_radius)
     rng = np.random.default_rng(config.seed + 10)
-    x0_raw = rng.standard_normal(config.nonconvex_dim)
-    x0 = 0.8 * config.radius * x0_raw / np.linalg.norm(x0_raw)
+    x0_raw = rng.standard_normal(obj.dim)
+    x0 = 0.8 * config.qpt_radius * x0_raw / np.linalg.norm(x0_raw)
     return NonconvexProblem(
         obj=obj,
-        lmo=L2BallLMO(radius=config.radius),
+        lmo=L2BallLMO(radius=config.qpt_radius),
         x0=x0,
-        L0=obj.L0,
-        L1=obj.L1,
-        D=2.0 * config.radius,
+        L0=l0,
+        L1=l1,
+        D=2.0 * config.qpt_radius,
     )
-
-
-def _exact_gap(obj: Objective, lmo: LMO, x: np.ndarray) -> float:
-    grad = obj.grad(x)
-    s = lmo(grad)
-    return float(np.dot(grad, x - s))
 
 
 def _build_curve(
@@ -218,6 +238,7 @@ def _build_curve(
     eps_max = max(
         (info["noise_bound"] for info in algorithm.gap_history), default=0.0
     )
+    m_max = max((info["M"] for info in algorithm.gap_history), default=0.0)
     return Curve(
         label=label,
         f_vals=f_vals,
@@ -227,6 +248,7 @@ def _build_curve(
         tilde_gaps=tilde_gaps,
         steps=list(algorithm.step_history),
         eps_max=eps_max,
+        M_max=m_max,
         stopped_at=algorithm.stopped_at,
     )
 
@@ -241,13 +263,15 @@ def run_proposed(
     max_iter: int,
     label: str,
     f_star: float = 0.0,
+    adaptive: bool = False,
 ) -> Curve:
-    """Run Algorithm 1 (proposed adaptive step size h_k)."""
+    """Run Algorithm 1 (with fixed certified constants or automatic local selection)."""
     params = oracle.parameters
     stopping_rule = InexactDualGapStoppingRule(
         tol=0.0, alpha=params["alpha"], delta=params["delta"]
     )
-    algorithm = ProposedMixedInexactFW(
+    algo_cls = AdaptiveMixedInexactFW if adaptive else ProposedMixedInexactFW
+    algorithm = algo_cls(
         obj=MixedInexactObjectiveWrapper(obj, oracle),
         lmo=lmo,
         L0=L0,
@@ -325,14 +349,20 @@ def experiment_convex(
     interactive: bool,
     verbose: bool,
 ) -> tuple[list[Curve], list[Curve]]:
-    """Experiment 1: Convex case -- proposed vs classical FW and influence of delta."""
+    """Experiment 1: Convex case -- proposed (auto & fixed) vs classical FW and delta."""
     log("Experiment 1: convex logistic regression on the l2-ball", verbose=verbose)
 
-    oracle_prop = MixedInexactOracle(
+    oracle_auto = MixedInexactOracle(
         obj=problem.obj,
         alpha=config.alpha,
         delta=config.delta,
         rng=np.random.default_rng(config.seed),
+    )
+    oracle_fixed = MixedInexactOracle(
+        obj=problem.obj,
+        alpha=config.alpha,
+        delta=config.delta,
+        rng=np.random.default_rng(config.seed + 100),
     )
     oracle_class = MixedInexactOracle(
         obj=problem.obj,
@@ -341,16 +371,29 @@ def experiment_convex(
         rng=np.random.default_rng(config.seed + 1),
     )
 
-    curve_prop = run_proposed(
+    curve_auto = run_proposed(
         problem.obj,
         problem.lmo,
         problem.x0,
         problem.L0,
         problem.L1,
-        oracle_prop,
+        oracle_auto,
         config.max_iter_convex,
-        r"Алгоритм~1, шаг $h_k$",
+        r"Автоподбор $(L_{0,k},L_{1,k})$",
         f_star=problem.f_star,
+        adaptive=True,
+    )
+    curve_fixed = run_proposed(
+        problem.obj,
+        problem.lmo,
+        problem.x0,
+        problem.L0,
+        problem.L1,
+        oracle_fixed,
+        config.max_iter_convex,
+        r"Алгоритм~1, фикс. $(L_0,L_1)$",
+        f_star=problem.f_star,
+        adaptive=False,
     )
     curve_class = run_classical(
         problem.obj,
@@ -361,16 +404,16 @@ def experiment_convex(
         r"FW, шаг $\frac{2}{k+2}$",
         f_star=problem.f_star,
     )
-    pair_curves = [curve_prop, curve_class]
+    pair_curves = [curve_auto, curve_fixed, curve_class]
 
     deltas = [0.0, 2e-3, 1.5e-2, 4e-2]
     delta_curves = []
-    for delta in deltas:
+    for idx_d, delta in enumerate(deltas):
         oracle_d = MixedInexactOracle(
             obj=problem.obj,
             alpha=config.alpha,
             delta=delta,
-            rng=np.random.default_rng(config.seed),
+            rng=np.random.default_rng(config.seed + 200 + idx_d),
         )
         delta_curves.append(
             run_proposed(
@@ -383,6 +426,7 @@ def experiment_convex(
                 config.max_iter_convex,
                 rf"$\delta={delta:g}$",
                 f_star=problem.f_star,
+                adaptive=True,
             )
         )
 
@@ -395,19 +439,19 @@ def experiment_convex(
             label=curve.label,
             **_style(i),
         )
-    threshold_1 = 2.0 * curve_prop.eps_max * problem.D
+    threshold_1 = 2.0 * curve_auto.eps_max * problem.D
     ax1.axhline(
         threshold_1,
-        color=_COLORS[2],
+        color=_COLORS[3],
         linestyle=":",
         linewidth=1.5,
-        label=rf"Порог $2\varepsilon D \approx {threshold_1:.2e}$",
+        label=rf"Оценка $2\varepsilon_{{N}} D \approx {threshold_1:.2e}$",
     )
     ax1.set_yscale("log")
     ax1.set_xlabel(r"Итерация $k$")
     ax1.set_ylabel(r"$f(x_k) - f^*$")
-    ax1.set_title(r"(а) Сравнение с шагом $\frac{2}{k+2}$")
-    ax1.legend(frameon=True, facecolor="white", framealpha=0.9, fontsize=9)
+    ax1.set_title(r"(а) Сравнение правил выбора шага")
+    ax1.legend(frameon=True, facecolor="white", framealpha=0.9, fontsize=8.5)
     ax1.grid(True, alpha=0.3)
 
     for i, curve in enumerate(delta_curves):
@@ -428,7 +472,7 @@ def experiment_convex(
     for c in pair_curves + delta_curves:
         log(
             f"  [Convex] {c.label}: final residual {c.residuals[-1]:.3e}, "
-            f"2*eps_max*D = {2.0 * c.eps_max * problem.D:.3e}",
+            f"M_max = {c.M_max:.4f}, 2*eps_max*D = {2.0 * c.eps_max * problem.D:.3e}",
             verbose=verbose,
         )
     return pair_curves, delta_curves
@@ -441,14 +485,20 @@ def experiment_nonconvex(
     interactive: bool,
     verbose: bool,
 ) -> list[Curve]:
-    """Experiment 2: Non-convex case -- proposed vs classical FW."""
-    log("Experiment 2: non-convex (L0, L1)-smooth objective on the l2-ball", verbose=verbose)
+    """Experiment 2: Non-convex QPT (arXiv:2605.25255) -- auto & fixed vs classical FW."""
+    log("Experiment 2: non-convex QPT objective on the Euclidean ball", verbose=verbose)
 
-    oracle_prop = MixedInexactOracle(
+    oracle_auto = MixedInexactOracle(
         obj=problem.obj,
         alpha=config.alpha,
         delta=config.delta,
         rng=np.random.default_rng(config.seed + 2),
+    )
+    oracle_fixed = MixedInexactOracle(
+        obj=problem.obj,
+        alpha=config.alpha,
+        delta=config.delta,
+        rng=np.random.default_rng(config.seed + 102),
     )
     oracle_class = MixedInexactOracle(
         obj=problem.obj,
@@ -457,15 +507,27 @@ def experiment_nonconvex(
         rng=np.random.default_rng(config.seed + 3),
     )
 
-    curve_prop = run_proposed(
+    curve_auto = run_proposed(
         problem.obj,
         problem.lmo,
         problem.x0,
         problem.L0,
         problem.L1,
-        oracle_prop,
+        oracle_auto,
         config.max_iter_nonconvex,
-        r"Алгоритм~1, шаг $h_k$",
+        r"Автоподбор $(L_{0,k},L_{1,k})$",
+        adaptive=True,
+    )
+    curve_fixed = run_proposed(
+        problem.obj,
+        problem.lmo,
+        problem.x0,
+        problem.L0,
+        problem.L1,
+        oracle_fixed,
+        config.max_iter_nonconvex,
+        r"Алгоритм~1, фикс. $(L_0,L_1)$",
+        adaptive=False,
     )
     curve_class = run_classical(
         problem.obj,
@@ -475,11 +537,11 @@ def experiment_nonconvex(
         config.max_iter_nonconvex,
         r"FW, шаг $\frac{2}{k+2}$",
     )
-    curves = [curve_prop, curve_class]
+    curves = [curve_auto, curve_fixed, curve_class]
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=_FIGSIZE, dpi=_DPI)
 
-    iters_gap = np.arange(1, len(curve_prop.min_exact_gaps) + 1)
+    iters_gap = np.arange(1, len(curve_auto.min_exact_gaps) + 1)
     for i, curve in enumerate(curves):
         ax1.loglog(
             iters_gap,
@@ -487,19 +549,19 @@ def experiment_nonconvex(
             label=curve.label,
             **_style(i),
         )
-    ref_curve = curve_prop.min_exact_gaps[0] / np.sqrt(iters_gap)
+    ref_curve = curve_auto.min_exact_gaps[0] / np.sqrt(iters_gap)
     ax1.loglog(
         iters_gap,
         ref_curve,
-        color=_COLORS[2],
+        color=_COLORS[3],
         linestyle=":",
         linewidth=1.5,
-        label=r"Оценка $O(1/\sqrt{k})$",
+        label=r"Наклон $k^{-1/2}$",
     )
     ax1.set_xlabel(r"Итерация $k$")
     ax1.set_ylabel(r"$\min_{0 \le j < k} G(x_j)$")
     ax1.set_title(r"(а) Минимальный зазор двойственности")
-    ax1.legend(frameon=True, facecolor="white", framealpha=0.9, fontsize=9)
+    ax1.legend(frameon=True, facecolor="white", framealpha=0.9, fontsize=8.5)
     ax1.grid(True, alpha=0.3)
 
     for i, curve in enumerate(curves):
@@ -509,17 +571,19 @@ def experiment_nonconvex(
             label=curve.label,
             **_style(i),
         )
+    ax2.set_yscale("log")
     ax2.set_xlabel(r"Итерация $k$")
     ax2.set_ylabel(r"$f(x_k)$")
     ax2.set_title(r"(б) Значение целевой функции")
-    ax2.legend(frameon=True, facecolor="white", framealpha=0.9, fontsize=9)
+    ax2.legend(frameon=True, facecolor="white", framealpha=0.9, fontsize=8.5)
     ax2.grid(True, alpha=0.3)
 
     _save(filename, interactive, verbose)
     for c in curves:
         log(
             f"  [Nonconvex] {c.label}: min gap {c.min_exact_gaps[-1]:.3e}, "
-            f"final f(x_k) = {c.f_vals[-1]:.6f}",
+            f"max f(x_k) = {max(c.f_vals):.6f}, final f(x_k) = {c.f_vals[-1]:.6f}, "
+            f"M_max = {c.M_max:.4f}, 2*eps_max*D = {2.0 * c.eps_max * problem.D:.3e}",
             verbose=verbose,
         )
     return curves
@@ -543,16 +607,18 @@ def run_experiments(verbose: bool = False, interactive: bool = False):
 
     convex_problem = setup_convex_problem(config)
     log(
-        f"Convex l2-ball: L0={convex_problem.L0:.3g}, L1={convex_problem.L1:.3g}, "
-        f"L={convex_problem.L:.3g}, f(x0)={float(convex_problem.obj(convex_problem.x0)):.6f}, "
-        f"f*={convex_problem.f_star:.6f}",
+        f"Convex l2-ball: L0={convex_problem.L0:.6f}, L1={convex_problem.L1:.6f}, "
+        f"L={convex_problem.L:.6f}, f(x0)={float(convex_problem.obj(convex_problem.x0)):.6f}, "
+        f"f*={convex_problem.f_star:.8f}, gap(x*)={convex_problem.f_star_gap:.3e}",
         verbose=verbose,
     )
 
     nonconvex_problem = setup_nonconvex_problem(config)
     log(
-        f"Non-convex l2-ball: L0={nonconvex_problem.L0:.3g}, L1={nonconvex_problem.L1:.3g}, "
-        f"f(x0)={float(nonconvex_problem.obj(nonconvex_problem.x0)):.6f}",
+        f"Non-convex QPT ball: dim={nonconvex_problem.obj.dim}, "
+        f"meas={nonconvex_problem.obj.num_measurements}, "
+        f"L0={nonconvex_problem.L0:.4f}, L1={nonconvex_problem.L1:.4f}, "
+        f"D={nonconvex_problem.D:.2f}, f(x0)={float(nonconvex_problem.obj(nonconvex_problem.x0)):.6f}",
         verbose=verbose,
     )
 

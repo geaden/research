@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from common.objectives import Objective
-from ..objectives import NonconvexCubicObjective
+from ..objectives import NonconvexCubicObjective, QuantumProcessTomographyObjective
 from ..oracles import MixedInexactOracle, MixedInexactObjectiveWrapper
 from ..stopping_rules import InexactDualGapStoppingRule
 
@@ -74,6 +74,19 @@ def test_nonconvex_cubic_objective():
     h = 1e-6
     num_grad = np.array(
         [(float(obj(x + h * e)) - float(obj(x - h * e))) / (2.0 * h) for e in np.eye(6)]
+    )
+    np.testing.assert_allclose(obj.grad(x), num_grad, rtol=1e-5, atol=1e-7)
+    assert obj.L0 >= np.max(np.abs(obj.diag_Q))
+
+
+def test_qpt_objective_gradient():
+    """Gradient of QuantumProcessTomographyObjective should match finite differences."""
+    obj = QuantumProcessTomographyObjective(n_qubits=1, lam=0.05, noise_std=0.01, seed=5)
+    rng = np.random.default_rng(12)
+    x = rng.standard_normal(obj.dim)
+    h = 1e-6
+    num_grad = np.array(
+        [(float(obj(x + h * e)) - float(obj(x - h * e))) / (2.0 * h) for e in np.eye(obj.dim)]
     )
     np.testing.assert_allclose(obj.grad(x), num_grad, rtol=1e-5, atol=1e-7)
 

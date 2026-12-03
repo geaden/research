@@ -28,10 +28,10 @@ def objective(data: tuple[np.ndarray, np.ndarray]) -> Objective:
 
 @pytest.fixture()
 def smoothness(data: tuple[np.ndarray, np.ndarray]) -> tuple[float, float]:
-    """(L0, L1) constants of the logistic regression."""
+    """Certified (L0, L1) constants of the logistic regression."""
     A, _ = data
     L = np.linalg.norm(A, 2) ** 2 / (4 * A.shape[0])
-    return 1e-2 * L, float(np.linalg.norm(A, axis=1).max())
+    return float(L), float(np.linalg.norm(A, axis=1).max())
 
 
 @pytest.fixture()
