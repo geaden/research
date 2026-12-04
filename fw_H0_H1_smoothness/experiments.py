@@ -1,21 +1,22 @@
-r"""Experiments for Frank-Wolfe under (H0, H1)-smoothness on strongly convex sets.
+r"""Experiments for Frank-Wolfe under (H0, H1)-smoothness on logistic regression.
 
 The feasible set is the Euclidean l2-ball (a strongly convex set).
 
 Produced figures (PGF, ``images/`` directory), named ``denisov{n}.pgf``:
-    * ``denisov1.pgf`` -- logistic regression on the l2-ball: comparison of the
-      proposed (H0, H1)-FW with G_k = |\langle \nabla f(x^k), d^k \rangle| in
-      the denominator, (L0, L1)-FW with ||\nabla f(x^k)|| in the denominator,
-      and classical FW (step 2/(k+2)), plus step-size warm-up dynamics.
-    * ``denisov2.pgf`` -- non-convex \gamma-quasar-convex optimization in
-      Regime 1 and local curvature bounds along the trajectory.
-    * ``denisov3.pgf`` -- duality gap G_k decay and step-size evolution on the
-      non-convex quasar-convex problem.
+    * ``denisov1.pgf`` -- unregularized logistic regression on the unit l2-ball
+      (boundary optimum, ||grad f(x*)|| > 0): comparison of the proposed
+      (H0, H1)-FW with G_k = |\langle \nabla f(x^k), d^k \rangle| in the
+      denominator, (L0, L1)-FW with ||\nabla f(x^k)|| in the denominator, and
+      classical FW (step 2/(k+2)), plus step-size warm-up dynamics.
+    * ``denisov2.pgf`` -- (a) l2-regularized logistic regression with an
+      interior optimum (||x*|| < 1, Polyak-Lojasiewicz regime) on the unit
+      l2-ball; (b) local curvature bounds along the unregularized logistic
+      regression trajectory.
 """
 
 import os
 from dataclasses import dataclass, field
-from typing import Callable, Optional
+from typing import Callable
 
 import numpy as np
 import matplotlib
@@ -33,19 +34,19 @@ try:
         L0L1FW,
         ClassicalH0H1FW,
     )
-    from .objectives import QuasarH0H1Problem
+    from .objectives import RegularizedLogisticRegression
 except ImportError:
     from algorithms import (
         GapDenominatorH0H1FW,
         L0L1FW,
         ClassicalH0H1FW,
     )
-    from objectives import QuasarH0H1Problem
+    from objectives import RegularizedLogisticRegression
 
 
 _COLORS = ["#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e", "#8c564b"]
 _LINESTYLES = ["-", "--", "-.", ":", (0, (5, 1)), (0, (3, 1, 1, 1))]
-_FIGSIZE = (13.5, 3.6)
+_FIGSIZE = (11.5, 3.6)
 _DPI = 100
 _FLOOR = 1e-10
 
@@ -56,6 +57,7 @@ class ExperimentConfig:
 
     n: int = 250
     radius: float = 1.0
+    reg_mu: float = 0.2
     max_iter: int = 300
     seed: int = 74
 
@@ -139,11 +141,20 @@ def _reference_optimum(
     return float(problem.obj(x))
 
 
-def setup_l2ball_problem(config: ExperimentConfig) -> LogRegProblem:
+def setup_l2ball_problem(
+    config: ExperimentConfig, mu: float = 0.0
+) -> LogRegProblem:
     A, y = _logreg_data(config)
     H0, H1, L0, L1, L = _smoothness_constants(A)
+    if mu > 0.0:
+        obj: Objective = RegularizedLogisticRegression(A, y, mu=mu)
+        H0 = H0 + mu
+        L0 = L0 + mu
+        L = L + mu
+    else:
+        obj = LogisticRegression(A, y)
     problem = LogRegProblem(
-        obj=LogisticRegression(A, y),
+        obj=obj,
         lmo=L2BallLMO(radius=config.radius),
         project=_project_l2_ball(config.radius),
         x0=np.zeros(config.n),
@@ -347,55 +358,34 @@ def experiment_methods_and_warmup(
     return curves
 
 
-def experiment_quasar_and_regimes(
+def experiment_interior_and_curvature(
     problem: LogRegProblem,
+    reg_problem: LogRegProblem,
     config: ExperimentConfig,
     filename: str,
     interactive: bool,
     verbose: bool,
-) -> None:
-    """Experiment 2: non-convex quasar-convex objective and local curvature bounds."""
-    log("Experiment 2: non-convex quasar-convex objective and local curvature bounds", verbose=verbose)
-
-    dim = 50
-    q_obj = QuasarH0H1Problem(
-        dim=dim, H0=0.05, H1=12.0, alpha=0.01, omega=3.0, shift_scale=1.0, seed=42
-    )
-    q_prob = LogRegProblem(
-        obj=q_obj,
-        lmo=L2BallLMO(radius=1.0),
-        project=_project_l2_ball(1.0),
-        x0=np.zeros(dim),
-        H0=q_obj.H0 + 2.0 * q_obj.alpha * (q_obj.omega ** 2),
-        H1=q_obj.H1,
-        L0=q_obj.H0 + 2.0 * q_obj.alpha * (q_obj.omega ** 2),
-        L1=q_obj.H1,
-        L=q_obj.H0 + q_obj.H1,
-        D=2.0,
-        f_star=float(q_obj(q_obj.x_optimal)),
+) -> list[Curve]:
+    """Experiment 2: interior-optimum regularized logistic regression and local curvature bounds."""
+    log(
+        "Experiment 2: regularized logistic regression (interior optimum) and local curvature bounds",
+        verbose=verbose,
     )
 
-    quasar_curves = [
+    reg_curves = [
         run_gap_denom(
-            q_prob,
-            200,
-            r"$(H_0,H_1)$-FW ($\gamma=1$)",
-            gamma=1.0,
-        ),
-        run_gap_denom(
-            q_prob,
-            200,
-            r"$(H_0,H_1)$-FW ($\gamma=0.5$)",
-            gamma=0.5,
+            reg_problem,
+            config.max_iter,
+            r"$(H_0,H_1)$-FW, $\widehat{H}_k=H_0+H_1 G_k$",
         ),
         run_l0l1(
-            q_prob,
-            200,
-            r"$(L_0,L_1)$-FW",
+            reg_problem,
+            config.max_iter,
+            r"$(L_0,L_1)$-FW, $\widehat{L}_k=L_0+L_1\|\nabla f(x^k)\|$",
         ),
         run_classical(
-            q_prob,
-            200,
+            reg_problem,
+            config.max_iter,
             r"Classical FW, $h_k = \frac{2}{k+2}$",
         ),
     ]
@@ -414,8 +404,8 @@ def experiment_quasar_and_regimes(
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=_FIGSIZE, dpi=_DPI)
     plot_residuals(
         ax1,
-        quasar_curves,
-        r"(a) Non-convex $\gamma$-quasar-convex objective",
+        reg_curves,
+        rf"(a) Regularized logistic regression ($\mu={config.reg_mu:g}$, interior $x^*$)",
     )
 
     ax2.plot(
@@ -439,83 +429,17 @@ def experiment_quasar_and_regimes(
     ax2.set_yscale("log")
     ax2.set_xlabel(r"Iteration $k$")
     ax2.set_ylabel(r"Curvature bound")
-    ax2.set_title(r"(b) Local curvature estimates along trajectory")
+    ax2.set_title(r"(b) Local curvature estimates (unregularized)")
     ax2.legend(frameon=True, facecolor="white", framealpha=0.9, fontsize=8.5)
     ax2.grid(True, alpha=0.3)
 
     _save(filename, interactive, verbose)
-    _log_curves(quasar_curves, verbose)
-
-
-
-
-def experiment_gap_and_quasar_steps(
-    problem: LogRegProblem,
-    config: ExperimentConfig,
-    filename: str,
-    interactive: bool,
-    verbose: bool,
-) -> None:
-    """Experiment 3: duality gap decay on logistic regression and residual bound."""
-    log("Experiment 3: duality gap decay on logistic regression", verbose=verbose)
-
-    curves = [
-        run_gap_denom(
-            problem,
-            config.max_iter,
-            r"$(H_0,H_1)$-FW, $\widehat{H}_k=H_0+H_1 G_k$",
-        ),
-        run_l0l1(
-            problem,
-            config.max_iter,
-            r"$(L_0,L_1)$-FW, $\widehat{L}_k=L_0+L_1\|\nabla f(x^k)\|$",
-        ),
-        run_classical(
-            problem,
-            config.max_iter,
-            r"Classical FW, $h_k = \frac{2}{k+2}$",
-        ),
-    ]
-
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=_FIGSIZE, dpi=_DPI)
-    for i, c in enumerate(curves):
-        ax1.plot(
-            np.arange(len(c.gaps)),
-            c.gaps,
-            label=c.label,
-            **_style(i),
-        )
-    ax1.set_yscale("log")
-    ax1.set_xlabel(r"Iteration $k$")
-    ax1.set_ylabel(r"Duality gap $G_k$")
-    ax1.set_title(r"(a) Duality gap $G_k$ on logistic regression")
-    ax1.legend(frameon=True, facecolor="white", framealpha=0.9, fontsize=8.5)
-    ax1.grid(True, alpha=0.3)
-
-    ax2.plot(
-        np.arange(len(curves[0].gaps)),
-        curves[0].gaps,
-        label=r"Duality gap $G_k$",
-        **_style(0),
-    )
-    ax2.plot(
-        np.arange(len(curves[0].residuals) - 1),
-        curves[0].residuals[:-1],
-        label=r"Residual $f(x^k) - f^*$",
-        **_style(1),
-    )
-    ax2.set_yscale("log")
-    ax2.set_xlabel(r"Iteration $k$")
-    ax2.set_ylabel(r"Value")
-    ax2.set_title(r"(b) Upper bound $f(x^k) - f^* \le G_k$ along trajectory")
-    ax2.legend(frameon=True, facecolor="white", framealpha=0.9, fontsize=8.5)
-    ax2.grid(True, alpha=0.3)
-
-    _save(filename, interactive, verbose)
+    _log_curves(reg_curves, verbose)
+    return reg_curves
 
 
 def run_experiments(verbose: bool = False, interactive: bool = False):
-    """Run all experiments and generate PGF figures."""
+    """Run all logistic regression experiments and generate PGF figures."""
     log("=" * 80, verbose=verbose)
     log("Frank-Wolfe under (H0, H1)-smoothness, logistic regression", verbose=verbose)
     log("=" * 80, verbose=verbose)
@@ -529,21 +453,26 @@ def run_experiments(verbose: bool = False, interactive: bool = False):
             log("TkAgg backend not available", verbose=verbose)
 
     config = ExperimentConfig()
-    l2ball = setup_l2ball_problem(config)
+    l2ball = setup_l2ball_problem(config, mu=0.0)
     log(
-        f"l2-ball: H0={l2ball.H0:.3g}, H1={l2ball.H1:.3g}, L={l2ball.L:.3g}, "
+        f"Unregularized l2-ball: H0={l2ball.H0:.3g}, H1={l2ball.H1:.3g}, L={l2ball.L:.3g}, "
         f"f(x0)={float(l2ball.obj(l2ball.x0)):.6f}, f*={l2ball.f_star:.6f}",
+        verbose=verbose,
+    )
+
+    reg_l2ball = setup_l2ball_problem(config, mu=config.reg_mu)
+    log(
+        f"Regularized (mu={config.reg_mu:g}) l2-ball: H0={reg_l2ball.H0:.3g}, "
+        f"H1={reg_l2ball.H1:.3g}, L={reg_l2ball.L:.3g}, "
+        f"f(x0)={float(reg_l2ball.obj(reg_l2ball.x0)):.6f}, f*={reg_l2ball.f_star:.6f}",
         verbose=verbose,
     )
 
     experiment_methods_and_warmup(
         l2ball, config, _figure_name(1), interactive, verbose
     )
-    experiment_quasar_and_regimes(
-        l2ball, config, _figure_name(2), interactive, verbose
-    )
-    experiment_gap_and_quasar_steps(
-        l2ball, config, _figure_name(3), interactive, verbose
+    experiment_interior_and_curvature(
+        l2ball, reg_l2ball, config, _figure_name(2), interactive, verbose
     )
 
     log("Done.", verbose=verbose)

@@ -58,3 +58,16 @@ def test_run_methods_on_l2ball():
         assert min(curve.residuals) >= 0.0
     assert c_gap.residuals[-1] < c_classical.residuals[-1]
 
+
+def test_run_methods_regularized_interior_optimum():
+    """It should run all methods on l2-regularized logistic regression with interior optimum."""
+    config = ExperimentConfig(n=20, max_iter=120, reg_mu=0.5)
+    problem = setup_l2ball_problem(config, mu=config.reg_mu)
+
+    c_gap = run_gap_denom(problem, config.max_iter, "gap")
+    c_classical = run_classical(problem, config.max_iter, "classical")
+
+    assert len(c_gap.residuals) == config.max_iter + 1
+    assert c_gap.residuals[-1] < c_classical.residuals[-1]
+
+

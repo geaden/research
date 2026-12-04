@@ -4,6 +4,30 @@ import numpy as np
 from common.objectives import Objective
 
 
+class RegularizedLogisticRegression(Objective):
+    r"""L2-regularized empirical logistic regression objective.
+
+    Minimizes:
+        f(x) = (1 / m) \sum_{i=1}^m \ln(1 + \exp(-y_i \langle a_i, x \rangle))
+               + (\mu / 2) \|x\|_2^2.
+    """
+
+    def __init__(self, A: np.ndarray, y: np.ndarray, mu: float = 0.0) -> None:
+        from common.objectives import LogisticRegression
+
+        assert mu >= 0.0, "mu must be non-negative"
+        self._base = LogisticRegression(A, y)
+        self.mu = float(mu)
+
+    def __call__(self, x: np.ndarray) -> np.ndarray:
+        return np.float64(
+            float(self._base(x)) + 0.5 * self.mu * float(np.dot(x, x))
+        )
+
+    def grad(self, x: np.ndarray) -> np.ndarray:
+        return self._base.grad(x) + self.mu * x
+
+
 class QuarticH0H1Problem(Objective):
     r"""Synthetic convex problem satisfying (H0, H1)-smoothness.
 

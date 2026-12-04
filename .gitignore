@@ -20,3 +20,6 @@ junit.xml
 
 # TeX
 build
+*.tex
+*.pgf
+*.sty
