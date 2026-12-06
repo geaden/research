@@ -7,7 +7,6 @@ from ..experiments import (
     _project_l2_ball,
     _smoothness_constants,
     setup_convex_problem,
-    setup_nonconvex_problem,
     run_proposed,
     run_classical,
 )
@@ -16,7 +15,6 @@ from ..oracles import MixedInexactOracle
 
 def test_figure_name():
     assert _figure_name(1) == "exp1_convex.pgf"
-    assert _figure_name(2) == "exp2_nonconvex.pgf"
 
 
 def test_project_l2_ball():
@@ -34,7 +32,7 @@ def test_smoothness_constants():
 
 
 def test_convex_experiment_runs():
-    config = ExperimentConfig(n=20, max_iter_convex=80)
+    config = ExperimentConfig(n=20, max_iter=80)
     problem = setup_convex_problem(config)
     oracle = MixedInexactOracle(
         obj=problem.obj,
@@ -49,53 +47,19 @@ def test_convex_experiment_runs():
         problem.L0,
         problem.L1,
         oracle,
-        config.max_iter_convex,
+        config.max_iter,
         "proposed",
         f_star=problem.f_star,
-        adaptive=True,
     )
     c_class = run_classical(
         problem.obj,
         problem.lmo,
         problem.x0,
         oracle,
-        config.max_iter_convex,
+        config.max_iter,
         "classical",
         f_star=problem.f_star,
     )
-    assert len(c_prop.residuals) == config.max_iter_convex + 1
-    assert len(c_class.residuals) == config.max_iter_convex + 1
+    assert len(c_prop.residuals) == config.max_iter + 1
+    assert len(c_class.residuals) == config.max_iter + 1
     assert c_prop.residuals[-1] < c_class.residuals[-1]
-
-
-def test_nonconvex_experiment_runs():
-    config = ExperimentConfig(qpt_qubits=1, max_iter_nonconvex=60)
-    problem = setup_nonconvex_problem(config)
-    oracle = MixedInexactOracle(
-        obj=problem.obj,
-        alpha=config.alpha,
-        delta=config.delta,
-        rng=np.random.default_rng(config.seed),
-    )
-    c_prop = run_proposed(
-        problem.obj,
-        problem.lmo,
-        problem.x0,
-        problem.L0,
-        problem.L1,
-        oracle,
-        config.max_iter_nonconvex,
-        "proposed",
-        adaptive=True,
-    )
-    c_class = run_classical(
-        problem.obj,
-        problem.lmo,
-        problem.x0,
-        oracle,
-        config.max_iter_nonconvex,
-        "classical",
-    )
-    assert len(c_prop.min_exact_gaps) == config.max_iter_nonconvex
-    assert len(c_class.min_exact_gaps) == config.max_iter_nonconvex
-    assert c_prop.min_exact_gaps[-1] < c_prop.min_exact_gaps[0]
