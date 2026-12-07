@@ -26,12 +26,12 @@ class GapDenominatorH0H1FW(BaseFrankWolfe):
     one has
         0 <= f(x^k) - f* <= (1 / \gamma) \langle \nabla f(x^k), x^k - s^k \rangle
                          = (1 / \gamma) |\langle \nabla f(x^k), d^k \rangle| = G_k / \gamma.
-    In Regime 1 (even for non-convex functions where f(x^k) - f* <= G_k or with
-    quasar-convex parameter \gamma), replacing the gradient norm in the
-    (L0, L1)-smooth denominator by G_k / \gamma yields the curvature bound and
-    step size without any estimate of f*:
+    In Regime 1 (for \gamma-quasar-convex functions where f(x^k) - f* <= G_k / \gamma),
+    replacing the gradient norm in the (L0, L1)-smooth denominator by G_k / \gamma
+    and using the quadratic upper bound from Lemma 7 of Vaswani, Sun, and Babanezhad (2026)
+    yields the curvature bound and short step size without any estimate of f* or factor e:
         \widehat{H}_k = H0 + (H1 / \gamma) * G_k,
-        h_k = min(1, G_k / (e * \widehat{H}_k * ||d^k||^2)).
+        h_k = min(1, G_k / (2 * \widehat{H}_k * ||d^k||^2)).
     """
 
     def __init__(
@@ -124,7 +124,7 @@ class GapDenominatorH0H1FW(BaseFrankWolfe):
             H_hat_k = self._smoothness_bound(denom_residual)
 
             if D_k > 1e-12 and numerator > 0:
-                h_raw = numerator / (np.e * ensure_non_zero(H_hat_k) * (D_k ** 2))
+                h_raw = numerator / (2.0 * ensure_non_zero(H_hat_k) * (D_k ** 2))
                 h_k = min(1.0, h_raw)
             else:
                 h_k = 0.0
@@ -414,13 +414,13 @@ class AdaptiveH0H1FW(BaseFrankWolfe):
 
             for _ in range(60):
                 conv_factor = self._conv_factor(r_check, H0, H1)
-                h_k = min(1.0, phi_k / (np.e * conv_factor * (D_k ** 2)))
+                h_k = min(1.0, phi_k / (2.0 * conv_factor * (D_k ** 2)))
                 x_next = x + h_k * d_k
                 if (
                     float(self._obj(x_next))
                     <= f_val
                     - h_k * phi_k
-                    + 0.5 * np.e * conv_factor * (h_k ** 2) * (D_k ** 2)
+                    + conv_factor * (h_k ** 2) * (D_k ** 2)
                 ):
                     break
                 if not flip:
